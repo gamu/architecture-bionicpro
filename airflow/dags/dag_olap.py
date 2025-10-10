@@ -66,9 +66,13 @@ def transform_data(**kwargs):
         logging.info("No data to transform")
         return pd.DataFrame()
     
-    df['usage_date'] = pd.to_datetime(df['usage_date'])
-    df['installation_date'] = pd.to_datetime(df['installation_date'])
-    df['last_active'] = pd.to_datetime(df['last_active'])
+    # Безопасно приводим к датам/датавремени; невалидные значения превращаем в NaT
+    df['usage_date'] = pd.to_datetime(df['usage_date'], errors='coerce')
+    df['installation_date'] = pd.to_datetime(df['installation_date'], errors='coerce')
+    df['last_active'] = pd.to_datetime(df['last_active'], errors='coerce')
+
+    # Отфильтровываем строки с отсутствующими ключевыми датами
+    df = df.dropna(subset=['usage_date', 'installation_date', 'last_active'])
     
     df.fillna({
         'total_sessions': 0,
@@ -78,6 +82,12 @@ def transform_data(**kwargs):
         'total_error_count': 0
     }, inplace=True)
     
+    # Приводим к питоновским типам для корректной передачи в psycopg2
+    df['usage_date'] = df['usage_date'].dt.date
+    df['installation_date'] = df['installation_date'].dt.date
+    # last_active должен быть datetime
+    df['last_active'] = df['last_active'].dt.to_pydatetime()
+
     return df
 
 def load_to_olap(**kwargs):
