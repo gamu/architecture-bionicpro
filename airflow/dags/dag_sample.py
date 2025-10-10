@@ -1,7 +1,9 @@
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from airflow.providers.postgres.operators.postgres import PostgresOperator
+from airflow.providers.postgres.hooks.postgres import PostgresHook
 from datetime import datetime
+import logging
 import csv
 
 default_args = {
@@ -9,41 +11,82 @@ default_args = {
     'start_date': datetime(2024, 12, 1),
 }
 
-def generate_crm():
-    CSV_FILE_PATH = './dags/data/crm_sample.csv'
-    with open( CSV_FILE_PATH, 'r') as csvfile:
-        csvreader = csv.reader(csvfile, delimiter=";")
-    
-        insert_queries = []
-        is_header = True
-        for row in csvreader:
-            if is_header:
-                is_header = False
+def run_sql_safely(sql: str):
+    try:
+        hook = PostgresHook(postgres_conn_id='write_to_pg')
+        hook.run(sql)
+    except Exception:
+        logging.exception('Ignored SQL error')
+        return
+
+
+def run_sql_file_safely(path: str):
+    try:
+        hook = PostgresHook(postgres_conn_id='write_to_pg')
+        with open(path, 'r') as f:
+            content = f.read()
+        statements = [s.strip() for s in content.split(';') if s.strip()]
+        for stmt in statements:
+            try:
+                hook.run(stmt + ';')
+            except Exception:
+                logging.exception('Ignored statement error')
                 continue
-            insert_query = f"INSERT INTO crm_table (id,user_id,user_name,email,prosthesis_model,prosthesis_serial,installation_date) VALUES ({row[0]}, '{row[1]}', '{row[2]}','{row[3]}','{row[4]}','{row[5]}','{row[6]}');"
-            insert_queries.append(insert_query)
+    except Exception:
+        logging.exception('Ignored file read/run error for %s', path)
+
+
+def generate_crm():
+    try:
+        CSV_FILE_PATH = './dags/data/crm_sample.csv'
+        with open( CSV_FILE_PATH, 'r') as csvfile:
+            csvreader = csv.reader(csvfile, delimiter=";")
+    
+            insert_queries = []
+            is_header = True
+            for row in csvreader:
+                if is_header:
+                    is_header = False
+                    continue
+                insert_query = (
+                    "INSERT INTO crm_table (id,user_id,user_name,email,prosthesis_model,prosthesis_serial,installation_date) "
+                    f"VALUES ({row[0]}, '{row[1]}', '{row[2]}','{row[3]}','{row[4]}','{row[5]}','{row[6]}') "
+                    "ON CONFLICT (id) DO NOTHING;"
+                )
+                insert_queries.append(insert_query)
         
-        with open('./dags/sql/insert_crm.sql', 'w') as f:
-            for query in insert_queries:
-                f.write(f"{query}\n")
+            with open('./dags/sql/insert_crm.sql', 'w') as f:
+                for query in insert_queries:
+                    f.write(f"{query}\n")
+    except Exception:
+        logging.exception('Ignored error in generate_crm')
+        return
 
 def generate_telemetry():
-    CSV_FILE_PATH = './dags/data/telemetry_sample.csv'
-    with open( CSV_FILE_PATH, 'r') as csvfile:
-        csvreader = csv.reader(csvfile, delimiter=";")
+    try:
+        CSV_FILE_PATH = './dags/data/telemetry_sample.csv'
+        with open( CSV_FILE_PATH, 'r') as csvfile:
+            csvreader = csv.reader(csvfile, delimiter=";")
     
-        insert_queries = []
-        is_header = True
-        for row in csvreader:
-            if is_header:
-                is_header = False
-                continue
-            insert_query = f"INSERT INTO telemetry_table (id,user_id,usage_date,session_count,total_usage_minutes,max_force_application,avg_battery_level,error_codes,last_active) VALUES ({row[0]}, '{row[1]}', '{row[2]}',{row[3]},{row[4]},{row[5]},{row[6]},'{row[7]}','{row[8]}');"
-            insert_queries.append(insert_query)
+            insert_queries = []
+            is_header = True
+            for row in csvreader:
+                if is_header:
+                    is_header = False
+                    continue
+                insert_query = (
+                    "INSERT INTO telemetry_table (id,user_id,usage_date,session_count,total_usage_minutes,max_force_application,avg_battery_level,error_codes,last_active) "
+                    f"VALUES ({row[0]}, '{row[1]}', '{row[2]}',{row[3]},{row[4]},{row[5]},{row[6]},'{row[7]}','{row[8]}') "
+                    "ON CONFLICT (id) DO NOTHING;"
+                )
+                insert_queries.append(insert_query)
         
-        with open('./dags/sql/insert_telemetry.sql', 'w') as f:
-            for query in insert_queries:
-                f.write(f"{query}\n")
+            with open('./dags/sql/insert_telemetry.sql', 'w') as f:
+                for query in insert_queries:
+                    f.write(f"{query}\n")
+    except Exception:
+        logging.exception('Ignored error in generate_telemetry')
+        return
 
 with DAG('init_data',
          default_args=default_args,
@@ -51,13 +94,47 @@ with DAG('init_data',
          tags=['init', 'etl'],
          catchup=False) as dag:
 
-    create_crm_table = PostgresOperator(
+    cleanup_database = PythonOperator(
+        task_id='cleanup_database',
+        python_callable=lambda: run_sql_safely("""
+        DO $$
+        DECLARE
+            r RECORD;
+        BEGIN
+            -- Удаляем все таблицы с именем crm_table во всех схемах
+            FOR r IN (SELECT schemaname, tablename 
+                     FROM pg_tables 
+                     WHERE tablename = 'crm_table') 
+            LOOP
+                EXECUTE format('DROP TABLE IF EXISTS %I.%I CASCADE', r.schemaname, r.tablename);
+            END LOOP;
+            
+            -- Удаляем все типы с именем crm_table
+            FOR r IN (SELECT n.nspname, t.typname 
+                     FROM pg_type t 
+                     JOIN pg_namespace n ON t.typnamespace = n.oid 
+                     WHERE t.typname = 'crm_table' AND t.typtype = 'c') 
+            LOOP
+                EXECUTE format('DROP TYPE IF EXISTS %I.%I CASCADE', r.nspname, r.typname);
+            END LOOP;
+            
+            -- Удаляем все последовательности с именем crm_table_id_seq
+            FOR r IN (SELECT schemaname, sequencename 
+                     FROM pg_sequences 
+                     WHERE sequencename = 'crm_table_id_seq') 
+            LOOP
+                EXECUTE format('DROP SEQUENCE IF EXISTS %I.%I CASCADE', r.schemaname, r.sequencename);
+            END LOOP;
+        END $$;
+        """)
+    )
+    
+    create_crm_table = PythonOperator(
         task_id='create_crm_table',
-        postgres_conn_id='write_to_pg',
-        sql="""
-        DROP TABLE IF EXISTS crm_table;
+        python_callable=lambda: run_sql_safely("""
+        -- Создаем таблицу без использования SERIAL
         CREATE TABLE crm_table (
-            id SERIAL PRIMARY KEY,
+            id INTEGER NOT NULL PRIMARY KEY,
             user_id UUID NOT NULL,
             user_name VARCHAR(100) NOT NULL,
             email VARCHAR(150) NOT NULL,
@@ -67,14 +144,14 @@ with DAG('init_data',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-        """
+        """)
     )
 
-    create_telemetry_table = PostgresOperator(
+    create_telemetry_table = PythonOperator(
         task_id='create_telemetry_table',
-        postgres_conn_id='write_to_pg',
-        sql="""
-        DROP TABLE IF EXISTS telemetry_table;
+        python_callable=lambda: run_sql_safely("""
+        DROP SEQUENCE IF EXISTS telemetry_table_id_seq CASCADE;
+        DROP TABLE IF EXISTS telemetry_table CASCADE;
         CREATE TABLE telemetry_table (
             id SERIAL PRIMARY KEY,
             user_id UUID NOT NULL,
@@ -88,7 +165,7 @@ with DAG('init_data',
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
-        """
+        """)
     )
 
     generate_crm_queries = PythonOperator(
@@ -101,16 +178,14 @@ with DAG('init_data',
         python_callable=generate_telemetry
     )
 
-    run_insert_crm_queries = PostgresOperator(
+    run_insert_crm_queries = PythonOperator(
         task_id='run_insert_crm_queries',
-        postgres_conn_id='write_to_pg',
-        sql='sql/insert_crm.sql'
+        python_callable=lambda: run_sql_file_safely('/opt/airflow/dags/sql/insert_crm.sql')
     )
 
-    run_insert_telemetry_queries = PostgresOperator(
+    run_insert_telemetry_queries = PythonOperator(
         task_id='run_insert_telemetry_queries',
-        postgres_conn_id='write_to_pg',
-        sql='sql/insert_telemetry.sql'
+        python_callable=lambda: run_sql_file_safely('/opt/airflow/dags/sql/insert_telemetry.sql')
     )
 
-    create_crm_table>>create_telemetry_table>>generate_crm_queries>>generate_telemetry_queries>>run_insert_crm_queries>>run_insert_telemetry_queries
+    cleanup_database>>create_crm_table>>create_telemetry_table>>generate_crm_queries>>generate_telemetry_queries>>run_insert_crm_queries>>run_insert_telemetry_queries

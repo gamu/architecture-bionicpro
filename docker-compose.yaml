@@ -198,7 +198,7 @@ services:
       postgres:
         condition: service_healthy
     command: >
-      bash -c "airflow db init && airflow users create --username admin --firstname admin --lastname admin --role Admin --email admin@sample.ru --password admin && (airflow connections delete 'write_to_pg' || true) && airflow connections add 'write_to_pg' --conn-type postgres --conn-host postgres --conn-login airflow --conn-password airflow --conn-schema sample --conn-port 5432"
+      bash -c " airflow db init && airflow users create \ --username admin \ --firstname admin \ --lastname admin \ --role Admin \ --email admin@sample.ru \ --password admin && (airflow connections delete 'write_to_pg' || true) && airflow connections add 'write_to_pg' --conn-type postgres --conn-host postgres --conn-login airflow --conn-password airflow --conn-schema sample --conn-port 5432"
     networks:
       - dag_sample
 

@@ -92,32 +92,19 @@ def load_to_olap(**kwargs):
         pg_hook = PostgresHook(postgres_conn_id='write_to_pg')
         connection = pg_hook.get_conn()
         cursor = connection.cursor()
-
+        
         insert_sql = """
         INSERT INTO olap_table (
             user_id, user_name, email, prosthesis_model, prosthesis_serial,
             installation_date, usage_date, total_sessions, total_usage_minutes,
             avg_max_force, avg_battery_level, total_error_count, last_active
         ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (user_id, usage_date) DO UPDATE SET
-            user_name = EXCLUDED.user_name,
-            email = EXCLUDED.email,
-            prosthesis_model = EXCLUDED.prosthesis_model,
-            prosthesis_serial = EXCLUDED.prosthesis_serial,
-            installation_date = EXCLUDED.installation_date,
-            total_sessions = EXCLUDED.total_sessions,
-            total_usage_minutes = EXCLUDED.total_usage_minutes,
-            avg_max_force = EXCLUDED.avg_max_force,
-            avg_battery_level = EXCLUDED.avg_battery_level,
-            total_error_count = EXCLUDED.total_error_count,
-            last_active = EXCLUDED.last_active,
-            updated_at = CURRENT_TIMESTAMP
         """
-
+        
         records = []
         for _, row in df.iterrows():
             record = (
-                row['user_id'], row['user_name'], row['email'],
+                row['user_id'], row['user_name'], row['email'], 
                 row['prosthesis_model'], row['prosthesis_serial'],
                 row['installation_date'], row['usage_date'],
                 row['total_sessions'], row['total_usage_minutes'],
@@ -125,15 +112,15 @@ def load_to_olap(**kwargs):
                 row['total_error_count'], row['last_active']
             )
             records.append(record)
-
+        
         cursor.executemany(insert_sql, records)
         connection.commit()
-
-        logging.info(f"Successfully upserted {len(records)} records to OLAP table")
-
+        
+        logging.info(f"Successfully loaded {len(records)} records to OLAP table")
+        
         cursor.close()
         connection.close()
-
+        
     except Exception as e:
         logging.error(f"Error loading data to OLAP: {str(e)}")
         raise
@@ -148,7 +135,8 @@ with DAG('olap_pipeline',
         task_id='create_olap_table',
         postgres_conn_id='write_to_pg',
         sql="""
-            CREATE TABLE IF NOT EXISTS olap_table (
+            DROP TABLE IF EXISTS olap_table;
+            CREATE TABLE olap_table (
                 id SERIAL PRIMARY KEY,
                 user_id UUID NOT NULL,
                 user_name VARCHAR(100) NOT NULL,
@@ -164,8 +152,7 @@ with DAG('olap_pipeline',
                 total_error_count INTEGER NOT NULL DEFAULT 0,
                 last_active TIMESTAMP NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-                UNIQUE (user_id, usage_date)
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             );
         """
     )
